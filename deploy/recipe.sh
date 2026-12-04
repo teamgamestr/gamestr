@@ -33,10 +33,35 @@ npm ci --no-audit --no-fund
 npm run build
 
 log "restarting $SERVICE"
-sudo systemctl restart "$SERVICE"
+# No sudo: `systemctl restart` for this unit is not on the deploy user's NOPASSWD
+# allowlist, and this recipe runs from a TTY-less oneshot, so sudo aborts with
+# "auth could not identify password for [ubuntu]" after a perfectly good build -
+# which is how this app sat behind its tip while the recipe reported failure. The
+# unit runs as the deploy user with Restart=always, so a TERM to its main process
+# is a restart: systemd brings it back on the code that was just built. Confirm
+# the PID changed rather than assuming it did; a unit that is not running has no
+# PID to signal.
+old_pid=$(systemctl show -p MainPID --value "$SERVICE")
+if [ -z "$old_pid" ] || [ "$old_pid" = "0" ]; then
+  log "$SERVICE is not running (MainPID ${old_pid:-none}); cannot restart it without sudo"
+  exit 1
+fi
+kill -TERM "$old_pid"
+new_pid="$old_pid"
+for _ in $(seq 1 30); do
+  new_pid=$(systemctl show -p MainPID --value "$SERVICE")
+  if [ -n "$new_pid" ] && [ "$new_pid" != "0" ] && [ "$new_pid" != "$old_pid" ]; then break; fi
+  sleep 1
+done
+if [ -z "$new_pid" ] || [ "$new_pid" = "0" ] || [ "$new_pid" = "$old_pid" ]; then
+  log "$SERVICE did not come back with a new PID after TERM (was $old_pid, now ${new_pid:-none})"
+  systemctl status "$SERVICE" --no-pager | tail -20 || true
+  exit 1
+fi
+log "$SERVICE restarted (pid $old_pid -> $new_pid)"
 if ! systemctl is-active --quiet "$SERVICE"; then
   log "$SERVICE is not running after the restart"
-  sudo systemctl status "$SERVICE" --no-pager | tail -20 || true
+  systemctl status "$SERVICE" --no-pager | tail -20 || true
   exit 1
 fi
 
